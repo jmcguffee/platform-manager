@@ -19,11 +19,20 @@ aws:
   # profile's own region plus every region a configured cluster in that account runs in.
   regions: []           # e.g. [us-east-1, us-west-2]
 
+# Access is judged by environment. Roles in a gated environment need a ticket to activate, so when
+# one isn't active pmgr reports it as "not activated" (info) instead of an error, skips it, and treats
+# the lower environments as the baseline. A broken session in any other environment is still an error.
+access:
+  gated_environments: [prd]   # prod and production count as prd; stage and staging as stg
+  # ticket_url: ""            # where to raise the activation ticket; gated findings link here instead of PIM
+
 # One entry per cluster. `pmgr init --from-kubeconfig` fills these in for you.
 clusters:
   - name: staging
     context: arn:aws:eks:us-east-1:111111111111:cluster/staging
     aws_profile: staging-platform
+    # environment: stg                    # optional: otherwise security.account_environments for the
+    #                                     # profile, then an environment word in the name, profile or context
     expected_role: PlatformAdmin          # part of the assumed-role ARN
     pim_group: AWS-Staging-PlatformAdmin  # shown in hints so you know what to activate
     # argocd_namespace: argocd          # where Argo CD runs (for the Argo check and `pmgr pf argo`)

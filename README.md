@@ -8,6 +8,9 @@ tells you the fix. `pmgr ui` shows everything as a dashboard in your browser.
   can't, it says why: an expired SSO session (one finding per session, not per
   profile), a role not activated in Azure PIM or not assigned in IAM Identity
   Center, VPN, a missing EKS access entry, or a cluster that no longer exists.
+  Access is grouped by environment (dev, uat, prd, …). Environments whose roles need a ticket to
+  activate (`access.gated_environments`, prd by default) show as "not activated" rather than
+  broken, so lower environments are the baseline and an un-ticketed prd doesn't fail the run.
 - **Security:** Internet exposure judged by environment, for private-VPC estates where
   `0.0.0.0/0` belongs only on the production internet-facing load balancer: security groups open
   to `0.0.0.0/0` or `::/0` (an error outside prd, and in prd unless the group is on the public
@@ -408,6 +411,14 @@ for its own region.
 - **Broken now vs. unreliable.** A workflow failing on `main` right now is an
   error. One that fails 30% of the time is a warning. Rates need at least six
   runs.
+- **Not activated isn't broken.** Each cluster and account belongs to an environment: its
+  `environment` setting, then `security.account_environments` for its profile, then an environment
+  word in its name, profile or context (`prod` and `production` count as `prd`). In a gated
+  environment, an expired or ungranted role is the normal state until someone raises a ticket, so
+  it's an info-level `auth.gated` finding and the run doesn't fail. Everything behind it is listed
+  as not checked, never as fixed. A wrong role, a missing profile or an unreachable endpoint there
+  is still reported as itself, and any broken session in a lower environment is still an error.
+  Reports list access by environment, and findings carry their environment.
 - **One cause, one finding.** If an SSO session is dead, that's one finding,
   and `pmgr` doesn't also report every cluster and Argo app behind it.
 - **SSO sessions don't show a fake countdown.** SSO and assume-role profiles

@@ -169,3 +169,81 @@ pim: {activation_url: ""}
   [ "$status" -eq 2 ]
   [[ "$output" == *"unknown keys typo"* ]]
 }
+
+@test "each cluster and account gets an environment, with aliases folded" {
+  config '
+security: {account_environments: {shared: uat}}
+access: {gated_environments: [prod]}
+'
+  got=$(with_env '[{"name":"a","aws_profile":"x","environment":"Production"},{"name":"shared","aws_profile":"shared"},
+                   {"name":"orders-dev","aws_profile":"y"},{"name":"b","aws_profile":"z","context":"arn:aws:eks:us-east-1:1:cluster/stage"},
+                   {"name":"misc","aws_profile":"misc"}]')
+  [ "$(jq -r 'map("\(.name)=\(.env)/\(.gated)") | join(",")' <<<"$got")" = \
+    "a=prd/true,shared=uat/false,orders-dev=dev/false,b=stg/false,misc=null/false" ]
+}
+
+@test "an inactive role in a gated environment is info, not an error" {
+  for state in expired no_access; do
+    f=$(auth_findings prod AWS-Prod "{\"profile\":\"prd\",\"state\":\"$state\",\"detail\":\"x\"}" prd true)
+    [ "$(jq -r .check <<<"$f")" = auth.gated ]
+    [ "$(jq -r .severity <<<"$f")" = info ]
+    [ "$(jq -r .env <<<"$f")" = prd ]
+    [[ "$(jq -r .fix <<<"$f")" == *AWS-Prod* ]]
+  done
+  # The same state outside a gated environment is still an error.
+  f=$(auth_findings staging "" '{"profile":"stg","state":"expired","detail":"x"}' uat false)
+  [ "$(jq -r .severity <<<"$f")" = error ]
+  # Other problems in a gated environment are still reported as they are.
+  f=$(auth_findings prod "" '{"profile":"prd","state":"wrong_role","detail":"x"}' prd true)
+  [ "$(jq -r .check <<<"$f")" = auth.wrong_role ]
+}
+
+@test "a ticket URL replaces the PIM link on gated findings" {
+  config '
+pim: {activation_url: "https://pim.example/activate"}
+access: {ticket_url: "https://tickets.example/new"}
+'
+  f=$(auth_findings prod "" '{"profile":"prd","state":"no_access","detail":"x"}' prd true)
+  [ "$(jq -r .link <<<"$f")" = "https://tickets.example/new" ]
+}
+
+@test "the sweep isolates access by environment and an un-ticketed prd doesn't fail the run" {
+  fake 0 "$(identity)" "" aws sts get-caller-identity --profile stg
+  fake 255 "" "An error occurred (ForbiddenException) when calling the GetRoleCredentials operation: No access" \
+    aws sts get-caller-identity --profile prd
+  fake 1 "" "" aws configure
+  fake 0 $'yes\n' "" kubectl --context ctx-staging
+  fake 0 "ctx-staging" "" kubectl config current-context
+  : >"$PMGR_TMP/unseen.txt"
+  access_sweep >"$PMGR_TMP/findings.jsonl"
+  util_skipped
+  [ "$(jq -r '[.[] | "\(.name)=\(.env)/\(.gated)"] | join(",")' "$PMGR_TMP/clusters.json")" = "staging=stg/false,prod=prd/true" ]
+  [ "$(checks <"$PMGR_TMP/findings.jsonl")" = "auth.gated " ]
+  grep -q "prd: prd role not activated (needs a ticket)" "$PMGR_TMP/unseen.txt"
+  report=$(report_build)
+  report_exit "$report"
+  [ "$(jq -r '[.environments[] | "\(.env):\(.status)"] | join(",")' <<<"$report")" = "stg:ok,prd:not_activated" ]
+  [ "$(jq -r '.clusters[] | select(.name == "prod") | .aws' <<<"$report")" = gated ]
+  [ "$(jq -r '[.sources[] | select(.gated)] | map(.name) | sort | join(",")' <<<"$report")" = "prd,prod" ]
+  NO_COLOR=1 run report_text "$report"
+  [[ "$output" == *"prd          not activated: needs a ticket, so not checked (prod)"* ]]
+}
+
+@test "a broken lower environment still fails the run" {
+  fake 255 "" "Token has expired" aws sts get-caller-identity --profile stg
+  fake 255 "" "No access" aws sts get-caller-identity --profile prd
+  fake 1 "" "" aws configure
+  fake 0 "" "" kubectl config current-context
+  access_sweep >"$PMGR_TMP/findings.jsonl"
+  report=$(report_build)
+  ! report_exit "$report"
+  [ "$(jq -r '[.environments[] | "\(.env):\(.status)"] | join(",")' <<<"$report")" = "stg:broken,prd:not_activated" ]
+  [ "$(jq -r '.findings[] | select(.check == "auth.expired") | .env' <<<"$report")" = stg ]
+}
+
+@test "the config checks access settings" {
+  printf 'access: {gated_environments: prd}\n' >"$PMGR_CONFIG"
+  run config_load
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"access.gated_environments must be a list"* ]]
+}

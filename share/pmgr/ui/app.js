@@ -18,6 +18,13 @@ const AWS_STATE = {
   unreachable: ["bad", "Can't reach AWS"],
   no_profile: ["bad", "Profile missing"],
   no_cli: ["bad", "AWS CLI missing"],
+  gated: ["off", "Not activated (needs a ticket)"],
+};
+const ENV_STATUS = {
+  ok: ["ok", "Reachable"],
+  partial: ["warn", "Partly checked"],
+  not_activated: ["off", "Not activated: needs a ticket"],
+  broken: ["bad", "Access broken"],
 };
 const K8S_STATE = {
   ok: ["ok", "Reachable"],
@@ -158,6 +165,7 @@ function hasErrors(list) { return list.some((f) => f.severity === "error" || f.s
 
 // ---------- pieces ----------
 function linkLabel(f) {
+  if (f.check === "auth.gated" && !f.link.includes("portal.azure.com")) return "Raise the access ticket";
   if (f.check.startsWith("auth.") && f.link.includes("portal.azure.com")) return "Open Azure PIM activation";
   if (f.check === "github.saml") return "Authorize SSO for this org";
   if (f.area === "pipeline") return "Open the failing run";
@@ -360,6 +368,7 @@ function findingRow(f) {
     h("div", { class: "f-head" },
       h("span", { class: "sev" }, SEV_LABEL[f.severity]),
       isNew(f) ? h("span", { class: "chip-s new", title: "Not in the last run" }, "new") : null,
+      f.env ? h("span", { class: "chip-s off env", title: "Environment" }, f.env) : null,
       h("span", { class: "where" }, f.resource),
       f.savings_usd_month ? h("span", { class: "save", title: "At on-demand list price" },
         `${f.savings_note === "up to" ? "up to " : ""}${usd(f.savings_usd_month)}/mo`) : null),
@@ -415,15 +424,18 @@ function argoLink(cluster) {
   return unseen ? ["off", "Can't read Applications"] : ["ok", "Healthy"];
 }
 
+// The access chains, one group per environment: lower environments first (the baseline), then the
+// ones whose roles need a ticket, which read as "not activated" rather than broken.
 function chains() {
   const r = app.report;
   const rows = [];
+  const envOf = (x) => x.env || "unassigned";
   for (const c of r.clusters || []) {
     const [ak, alabel] = AWS_STATE[c.aws] || ["bad", c.aws];
     const [kk, klabel] = K8S_STATE[c.kubernetes] || ["bad", c.kubernetes];
     const [wk, wdetail] = workloadLink(c);
     const [gk, gdetail] = argoLink(c);
-    rows.push(
+    rows.push([envOf(c),
       h(
         "div",
         { class: "chain" },
@@ -440,22 +452,31 @@ function chains() {
           h("span", { class: `joint ${kk === "ok" ? "" : "broken"}`, "aria-hidden": "true" }),
           link(gk, "Argo CD", gdetail),
         ),
-      ),
-    );
+      )]);
   }
   for (const a of r.accounts || []) {
     const [ak, alabel] = AWS_STATE[a.aws] || ["bad", a.aws];
-    rows.push(
+    rows.push([envOf(a),
       h(
         "div",
         { class: "chain" },
         h("div", { class: "chain-name" }, a.name, h("small", {}, a.account ? `Account ${a.account}` : `Profile ${a.profile}`)),
         h("div", { class: "links single", role: "list" }, link(ak, "AWS session", alabel)),
-      ),
-    );
+      )]);
   }
   if (!rows.length) return h("p", { class: "empty" }, "No clusters or accounts are configured. Add them to your config file, then run pmgr ui.");
-  return h("div", { class: "chains" }, rows);
+  const envs = r.environments && r.environments.length ? r.environments : [{ env: "unassigned", status: "", gated: false }];
+  const known = new Set(envs.map((e) => e.env));
+  const groups = envs.map((e) => {
+    const [tone, label] = ENV_STATUS[e.status] || ["off", ""];
+    const members = rows.filter(([env]) => env === e.env || (e === envs[envs.length - 1] && !known.has(env))).map(([, row]) => row);
+    if (!members.length) return null;
+    return h("div", { class: "chain-group" },
+      h("div", { class: "chain-env" }, h("b", {}, e.env), label ? h("span", { class: `chip-s ${tone}` }, label) : null,
+        e.gated ? h("small", {}, "Roles here need a ticket to activate. Lower environments are the baseline.") : null),
+      members);
+  });
+  return h("div", { class: "chains" }, groups);
 }
 
 function usageBars(rows, max) {
@@ -639,7 +660,7 @@ function lede(text, tone, sub) {
   return h("div", { class: "lede" }, h("h2", { class: `verdict${tone ? ` ${tone}` : ""}` }, text), sub ? h("p", { class: "verdict-sub" }, sub) : null);
 }
 function sourceProblems(type) {
-  const bad = sources().filter((s) => s.type === type && !s.ok);
+  const bad = sources().filter((s) => s.type === type && !s.ok && !s.gated);
   if (!bad.length) return null;
   return h("div", { class: "callout" },
     h("p", { class: "callout-title" }, `Couldn't read ${plural(bad.length, type === "repo" ? "repo" : type, type === "repo" ? "repos" : `${type}s`)}`),
@@ -662,7 +683,7 @@ function overview() {
   const wfs = metrics("workflow");
   const worst = wfs.filter((w) => w.success_rate != null && w.runs >= 3).sort((a, b) => a.success_rate - b.success_rate).slice(0, 5);
   const busiest = [...wfs].sort((a, b) => b.minutes - a.minutes).slice(0, 5);
-  const unread = sources().filter((x) => !x.ok).length;
+  const unread = sources().filter((x) => !x.ok && !x.gated).length;
 
   const right = [changesPanel()];
   if (dd && metrics("shift").length) {
@@ -901,7 +922,7 @@ function access() {
   const list = inView("access").sort(bySeverity);
   return [
     h("h2", { class: "verdict" }, hasErrors(list) ? "Some access is broken." : "Access is working."),
-    h("p", { class: "verdict-sub" }, "Each row follows the path a command takes: your AWS session, then the cluster's API, then what runs on it."),
+    h("p", { class: "verdict-sub" }, "Grouped by environment. Each row follows the path a command takes: your AWS session, then the cluster's API, then what runs on it. An environment whose roles need a ticket shows as not activated, not broken."),
     chains(),
     h("h2", {}, "Findings"),
     list.length ? findingList(list) : h("p", { class: "empty" }, "No access problems."),
@@ -1200,16 +1221,16 @@ function pipelines() {
 
 function sourcesView() {
   const all = sources();
-  const bad = all.filter((s) => !s.ok);
+  const bad = all.filter((s) => !s.ok && !s.gated);
   const label = { cluster: "Cluster", account: "AWS account", repo: "Repo", datadog: "Datadog", security: "Security check" };
   return [
     h("h2", { class: `verdict${bad.length ? " bad" : ""}` }, bad.length ? `pmgr couldn't read ${plural(bad.length, "source", "sources")}.` : "pmgr could read everything."),
     h("p", { class: "verdict-sub" }, "What each check tried to read and what happened. When something is missing from another view, the reason is here."),
     all.length
-      ? table([["Source"], ["Name"], ["Status"], ["What happened"]],
-          [...all].sort((a, b) => a.ok - b.ok).map((s) => h("tr", { class: s.ok ? "" : "row-bad" },
-            h("td", {}, label[s.type] || s.type), h("td", {}, h("b", {}, s.name)),
-            h("td", {}, h("span", { class: `chip-s ${s.ok ? "ok" : "bad"}` }, s.ok ? "Read" : "Not read")),
+      ? table([["Source"], ["Name"], ["Environment"], ["Status"], ["What happened"]],
+          [...all].sort((a, b) => (a.ok || a.gated) - (b.ok || b.gated)).map((s) => h("tr", { class: s.ok || s.gated ? "" : "row-bad" },
+            h("td", {}, label[s.type] || s.type), h("td", {}, h("b", {}, s.name)), h("td", {}, s.env || ""),
+            h("td", {}, h("span", { class: `chip-s ${s.ok ? "ok" : s.gated ? "off" : "bad"}` }, s.ok ? "Read" : s.gated ? "Not activated" : "Not read")),
             h("td", {}, s.detail, s.fix ? h("div", { class: "fix-line" }, richText(s.fix)) : null))))
       : h("p", { class: "empty" }, "Nothing has been checked yet."),
   ];
@@ -1288,7 +1309,7 @@ function navBadge(v) {
     n = g[0].items.length + g[2].items.length;
     if (g[0].items.length) tone = "bad";
   } else if (v === "sources") {
-    n = sources().filter((x) => !x.ok).length;
+    n = sources().filter((x) => !x.ok && !x.gated).length;
   } else if (AREAS[v]) {
     const c = counts(inView(v));
     n = c.critical + c.error + c.warning;

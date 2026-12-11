@@ -105,7 +105,7 @@ config_load() {
       | if ($bad | length) > 0 then "\($where): unknown keys \($bad | join(", "))" else empty end;
     [
       (.clusters // [] | to_entries[] | .key as $i | .value
-        | keys_ok(["name","context","aws_profile","expected_role","pim_group","region","eks_cluster","argocd_namespace","argocd_service","argocd_port",
+        | keys_ok(["name","context","aws_profile","environment","expected_role","pim_group","region","eks_cluster","argocd_namespace","argocd_service","argocd_port",
                    "argocd_secret","argocd_secret_key","argocd_secret_profile","argocd_username"];
                   "clusters[\($i)]"),
           (if (.name // "") == "" or (.context // "") == "" or (.aws_profile // "") == ""
@@ -118,6 +118,10 @@ config_load() {
        then "Cluster names must be unique" else empty end),
       (if (.aws.refresh_command // ["aws"]) | (type != "array" or length == 0 or any(type != "string"))
        then "aws.refresh_command must be a list of strings" else empty end),
+      (if (.access.gated_environments // []) | (type != "array" or any(type != "string"))
+       then "access.gated_environments must be a list of environments, e.g. [prd]" else empty end),
+      (if (.access.ticket_url // "") | type != "string"
+       then "access.ticket_url must be a URL" else empty end),
       (if (.aws.regions // []) | (type != "array" or any(type != "string"))
        then "aws.regions must be a list of regions, e.g. [us-east-1, us-west-2]" else empty end),
       (.utilization.regions // {} | to_entries[] | select((.value | type) as $t | ($t != "string" and $t != "array"))
@@ -134,6 +138,28 @@ pim_url() {
   jq -r 'if (.pim | has("activation_url")) then .pim.activation_url // ""
          else "https://portal.azure.com/#view/Microsoft_Azure_PIMCommon/ActivationMenuBlade/~/aadgroup" end' \
     <<<"$PMGR_CONFIG_JSON"
+}
+
+# --- environments ---------------------------------------------------------
+# Each cluster and account belongs to an environment (dev, uat, prd, ...). Some environments' roles
+# need a ticket to activate, so an inactive session there is the normal state, not a fault: pmgr
+# reports it as "not activated" and treats the lower environments as the baseline.
+
+# with_env JSON_ARRAY : each entry (cluster or account) plus env (lowercase, or null) and gated.
+# env: the entry's own `environment`, then security.account_environments for its profile, then a
+# whole-word environment in its name, profile or context. Aliases are folded (prod and production
+# are prd; stage and staging are stg) so one environment is one group.
+with_env() {
+  jq -c --argjson cfg "$PMGR_CONFIG_JSON" '
+    def low: (. // "") | tostring | ascii_downcase;
+    def canon: low | {prod: "prd", production: "prd", stage: "stg", staging: "stg"}[.] // .;
+    def from_name: low
+      | (capture("(^|[-_./:])(?<e>prd|prod|production|uat|rc|stg|stage|staging|dev|qa|test|sandbox)([-_./:]|$)") // {}).e;
+    ([($cfg.access.gated_environments // ["prd"])[] | canon]) as $gated
+    | map(. + {env: ((.environment // $cfg.security.account_environments[.aws_profile // ""]
+                      // (.name | from_name) // (.aws_profile | from_name) // (.context | from_name))
+                     | if . == null or . == "" then null else canon end)}
+          | .env as $e | . + {gated: ($e != null and ($gated | index($e)) != null)})' <<<"$1"
 }
 
 # --- findings -------------------------------------------------------------

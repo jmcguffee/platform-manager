@@ -10,9 +10,10 @@ util_skipped() {
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     grep -qxF "$line" "$PMGR_TMP/unseen.txt" 2>/dev/null || printf '%s\n' "$line" >>"$PMGR_TMP/unseen.txt"
-  done < <(jq -rs '[.[0][], .[1][] | {profile: .aws_profile, state: (.auth.state // "unknown")}]
+  done < <(jq -rs '[.[0][], .[1][] | {profile: .aws_profile, state: (.auth.state // "unknown"), env, gated: (.gated // false)}]
       | map(select(.state != "ok" and .state != "expiring")) | unique_by(.profile)[]
-      | ({expired: "AWS session expired", no_access: "no access", no_profile: "no such AWS profile", network: "AWS unreachable",
+      | (if .gated and (.state == "expired" or .state == "no_access") then "\(.env) role not activated (needs a ticket)" else null end) as $gated
+      | ($gated // {expired: "AWS session expired", no_access: "no access", no_profile: "no such AWS profile", network: "AWS unreachable",
           no_cli: "no AWS CLI", wrong_role: "wrong role"}[.state] // "AWS session not working (\(.state))") as $why
       | "\(.profile): \($why), so its accounts weren'"'"'t checked for utilization or security"' \
       "$PMGR_TMP/clusters.json" "$PMGR_TMP/accounts.json" 2>/dev/null)

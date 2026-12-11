@@ -72,10 +72,12 @@ current_context() {
 
 # cluster_findings STATUS_JSON : findings for one cluster's combined status.
 cluster_findings() {
-  local status=$1 name pim_group
+  local status=$1 name pim_group env gated
   name=$(jq -r '.name' <<<"$status")
   pim_group=$(jq -r '.pim_group // ""' <<<"$status")
-  auth_findings "$name" "$pim_group" "$(jq -c '.auth' <<<"$status")"
+  env=$(jq -r '.env // ""' <<<"$status")
+  gated=$(jq -r '.gated // false' <<<"$status")
+  auth_findings "$name" "$pim_group" "$(jq -c '.auth' <<<"$status")" "$env" "$gated"
 
   # The exec plugin often includes the AWS error, which says more than "Unauthorized".
   local k8s detail aws_state
@@ -85,13 +87,13 @@ cluster_findings() {
     aws_state=$(auth_classify "$detail")
     if [ "$aws_state" = expired ] || [ "$aws_state" = no_access ]; then
       auth_findings "$name" "$pim_group" "$(jq -c --arg s "$aws_state" --arg d "$detail" \
-        '.auth + {state: $s, detail: $d}' <<<"$status")"
+        '.auth + {state: $s, detail: $d}' <<<"$status")" "$env" "$gated"
       return 0
     fi
   fi
 
   jq -c --arg pim "$(pim_url)" '
-    . as $c | {area: "cluster", resource: .name, evidence: {context: .context}, link: "", diag: {type: "cluster", cluster: .name}} as $base
+    . as $c | {area: "cluster", resource: .name, env: .env, evidence: {context: .context}, link: "", diag: {type: "cluster", cluster: .name}} as $base
     | if .kubernetes == "gone" then $base + {check: "cluster.gone", severity: "warning",
         message: "\(.detail). The kubeconfig context is stale.",
         fix: "Remove it with `kubectl config delete-context \(.context)` and drop '"'"'\(.name)'"'"' from your config."}
@@ -126,12 +128,13 @@ access_sweep() {
   mkdir -p "$PMGR_TMP/auth" "$PMGR_TMP/k8s"
 
   local clusters accounts
-  clusters=$(jq -c --argjson only "${filter:-null}" \
-    '[.clusters // [] | .[] | select($only == null or (.name as $n | $only | index($n)))]' <<<"$PMGR_CONFIG_JSON")
+  clusters=$(with_env "$(jq -c --argjson only "${filter:-null}" \
+    '[.clusters // [] | .[] | select($only == null or (.name as $n | $only | index($n)))]' <<<"$PMGR_CONFIG_JSON")")
   if [ -z "$filter" ]; then
     accounts=$(jq -c '([.clusters // [] | .[].aws_profile]) as $covered
       | [.aws.profiles // [] | .[] | select(. as $p | $covered | index($p) | not)]
       | map({name: ., aws_profile: ., expected_role: "", pim_group: ""})' <<<"$PMGR_CONFIG_JSON")
+    accounts=$(with_env "$accounts")
   else
     accounts='[]'
   fi
@@ -201,6 +204,6 @@ access_sweep() {
   # Findings.
   jq -c '.[]' "$PMGR_TMP/clusters.json" | while IFS= read -r c; do cluster_findings "$c"; done
   jq -c '.[]' "$PMGR_TMP/accounts.json" | while IFS= read -r c; do
-    auth_findings "$(jq -r .name <<<"$c")" "" "$(jq -c .auth <<<"$c")"
+    auth_findings "$(jq -r .name <<<"$c")" "" "$(jq -c .auth <<<"$c")" "$(jq -r '.env // ""' <<<"$c")" "$(jq -r '.gated' <<<"$c")"
   done
 }

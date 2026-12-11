@@ -18,6 +18,27 @@ report_build() {
     --argjson sources "${sources:-[]}" --argjson metrics "${metrics:-[]}" \
     --argjson config "$PMGR_CONFIG_JSON" --arg pim "$(pim_url)" --arg areas "${PMGR_AREAS:-}" --arg workspace "$(pmgr_workspace)" \
     --slurpfile clusters "$PMGR_TMP/clusters.json" --slurpfile accounts "$PMGR_TMP/accounts.json" '
+    # The session state to show: "gated" when a ticket-gated environment simply isn'"'"'t activated.
+    def aws_state: if (.gated // false) and (.auth.state == "expired" or .auth.state == "no_access") then "gated" else .auth.state end;
+    ($clusters[0] + $accounts[0]) as $targets
+    # A finding'"'"'s environment from the cluster or account its resource starts with.
+    | def env_of($r): ($r | split("/")[0] | split(":")[0]) as $who
+        | [$targets[] | select(.name == $who or .aws_profile == $who) | .env | select(. != null)] | first;
+    def env_rank: ["sandbox","dev","test","qa","rc","stg","stage","staging","uat","prd","prod","production"] as $o
+        | ($o | index(.)) // 50;
+    # ok: every cluster reachable and session live; gated: not activated, by design; broken: anything else.
+    def environments:
+      [$targets[] | . + {aws: aws_state} | .env //= "unassigned"] | group_by(.env)
+      | map(. as $g | {env: $g[0].env, gated: ($g | any(.gated // false)),
+             targets: [$g[] | .name] | unique,
+             ok: [$g[] | select((.aws == "ok" or .aws == "expiring") and ((has("context") | not) or .kubernetes == "ok")) | .name] | unique,
+             not_activated: [$g[] | select(.aws == "gated") | .name] | unique}
+          | . + {broken: (.targets - .ok - .not_activated)}
+          | . + {status: (if (.broken | length) > 0 then "broken" elif (.not_activated | length) > 0 and (.ok | length) == 0 then "not_activated"
+                          elif (.not_activated | length) > 0 then "partial" else "ok" end)})
+      | sort_by(.gated, (.env | env_rank), .env)
+      | map(. as $e | . + {findings: ([$findings[] | select((.env // env_of(.resource)) == $e.env) | .severity]
+                                       | group_by(.) | map({(.[0]): length}) | add // {})});
     {
       generated_at: (now | todateiso8601),
       areas: ($areas | split(" ") | map(select(. != ""))),
@@ -32,23 +53,33 @@ report_build() {
         pim_url: $pim,
         repos: [$config.github.repos // [] | .[] | {name, kind: (.kind // "other")}]
       },
-      clusters: [$clusters[0][] | {name, context, current, aws: .auth.state, arn: .auth.arn,
+      clusters: [$clusters[0][] | {name, context, current, env, gated: (.gated // false), aws: aws_state, arn: .auth.arn,
                  kubernetes, expires_at: .auth.expires_at}],
-      accounts: [$accounts[0][] | {name, profile: .aws_profile, aws: .auth.state, arn: .auth.arn,
+      accounts: [$accounts[0][] | {name, profile: .aws_profile, env, gated: (.gated // false), aws: aws_state, arn: .auth.arn,
                  account: .auth.account}],
-      # A stable short id per finding (a djb2 hash of check and resource), for Diagnose.
-      findings: [$findings[] | . + {id: ("f" + ((.check + "|" + .resource) | reduce explode[] as $c (5381; (. * 33 + $c) % 4294967296) | tostring))}],
+      # One row per environment, lower environments first and gated ones last, so a healthy dev and uat
+      # read as the baseline and an un-ticketed prd reads as "not activated", not "broken".
+      environments: environments,
+      # A stable short id per finding (a djb2 hash of check and resource), for Diagnose. Findings about
+      # a cluster or account carry its environment.
+      findings: [$findings[] | . + {env: (.env // env_of(.resource))}
+                 | . + {id: ("f" + ((.check + "|" + .resource) | reduce explode[] as $c (5381; (. * 33 + $c) % 4294967296) | tostring))}],
       usage_minutes: $usage,
       unseen: $unseen,
       metrics: $metrics,
       # Clusters and accounts first, from the access results, then what each sense recorded.
       sources: (
         [$clusters[0][] | {type: "cluster", name, ok: (.kubernetes == "ok"),
-           detail: ({ok: "Reachable", gone: .detail, not_active: .detail, skipped: "Not checked: the AWS session for \(.aws_profile) is \(.auth.state | gsub("_"; " "))"}[.kubernetes]
-                    // "Kubernetes: \(.kubernetes | gsub("_"; " ")). \(.detail)"),
+           env, gated: (aws_state == "gated"),
+           detail: (if .kubernetes == "skipped" and aws_state == "gated" then "Not checked: \(.env) roles need a ticket to activate"
+                    else ({ok: "Reachable", gone: .detail, not_active: .detail, skipped: "Not checked: the AWS session for \(.aws_profile) is \(.auth.state | gsub("_"; " "))"}[.kubernetes]
+                    // "Kubernetes: \(.kubernetes | gsub("_"; " ")). \(.detail)") end),
            fix: "", context}]
         + [($clusters[0][], $accounts[0][]) | select(.auth.state != "ok" and .auth.state != "expiring") | {type: "account", name: .aws_profile,
-           ok: false, detail: "AWS session is \(.auth.state | gsub("_"; " ")): \(.auth.detail)", fix: "Run pmgr login \(.name)"}]
+           ok: false, env, gated: (aws_state == "gated"),
+           detail: (if aws_state == "gated" then "Not activated: \(.env) roles need a ticket to activate"
+                    else "AWS session is \(.auth.state | gsub("_"; " ")): \(.auth.detail)" end),
+           fix: "Run pmgr login \(.name)"}]
         | unique_by([.type, .name])) + $sources
     }'
 }
@@ -64,19 +95,34 @@ report_text() {
   jq -r --argjson color "$color" --argjson all "$all" '
     def c($code; $s): if $color == 1 then "\u001b[\($code)m\($s)\u001b[0m" else $s end;
     def pad($n): . + (" " * ([$n - length, 0] | max));
-    def session: if .aws == "ok" then "ok" else (.aws | gsub("_"; " ")) end;
+    def session: if .aws == "ok" then "ok" elif .aws == "gated" then "not activated (ticket)" else (.aws | gsub("_"; " ")) end;
+    def env_line:
+      ((.findings.critical // 0) + (.findings.error // 0)) as $bad
+      | if .status == "ok" then c("32"; "ok") + " (\(.ok | length) of \(.targets | length) reachable)"
+        elif .status == "not_activated" then c("2"; "not activated: needs a ticket, so not checked (\(.not_activated | join(", ")))")
+        elif .status == "partial" then c("33"; "partly checked") + ": \(.not_activated | join(", ")) not activated (needs a ticket)"
+        else c("31"; "access broken") + ": \(.broken | join(", "))" end
+      + (if $bad > 0 then ", " + c("31"; "\($bad) error(s)") else "" end)
+      + (if (.findings.warning // 0) > 0 then ", \(.findings.warning) warning(s)" else "" end);
     {critical: "35", error: "31", warning: "33", info: "36"} as $colors
     | {critical: "CRIT", error: "ERR ", warning: "WARN", info: "INFO"} as $labels
     | {auth: "Access", cluster: "Clusters", workload: "Workloads", apps: "Apps", traffic: "Load balancing", lifecycle: "Lifecycle", edge: "Edge (WAF, CloudFront, ALB, ACM)", data: "Data stores", identity: "Identity (IAM)", compute: "Compute and network", utilization: "Utilization", oncall: "On-call", security: "Security", argo: "Argo CD", pipeline: "Pipelines", workflow: "Workflow gaps"} as $titles
-    | ([.clusters[] | [(if .current then "*" else "" end), .name, session,
+    | ([.environments[]?.env] | map(select(. != null))) as $env_order
+    | def env_pos: (.env // "unassigned") as $e | ($env_order | index($e)) // 99;
+    ([.clusters[] | [env_pos, (if .current then "*" else "" end), (.env // "-"), .name, session,
           (if .kubernetes == "skipped" then "-" else (.kubernetes | gsub("_"; " ")) end), .context]]
-       + [.accounts[] | ["", .name, session, "-", "(account \(if .account == "" then .profile else .account end))"]]) as $rows
+       + [.accounts[] | [env_pos, "", (.env // "-"), .name, session, "-", "(account \(if .account == "" then .profile else .account end))"]]
+       | sort_by(.[0]) | map(.[1:])) as $rows
     | (if $all == 1 then .findings else [.findings[] | select(.severity != "info")] end) as $shown
     | ((.findings | length) - ($shown | length)) as $hidden
     | (if ($rows | length) > 0 then
-        ([["", "NAME", "AWS SESSION", "KUBERNETES", "CONTEXT"]] + $rows) as $t
-        | [range(0; 5) as $i | [$t[][$i] | length] | max] as $w
-        | ($t[] | [range(0; 5) as $i | .[$i] | pad($w[$i])] | join("  ") | sub(" +$"; "")), ""
+        ([["", "ENV", "NAME", "AWS SESSION", "KUBERNETES", "CONTEXT"]] + $rows) as $t
+        | [range(0; 6) as $i | [$t[][$i] | length] | max] as $w
+        | ($t[] | [range(0; 6) as $i | .[$i] | pad($w[$i])] | join("  ") | sub(" +$"; "")), ""
+       else empty end),
+      (if ([.environments[]?] | length) > 1 or ([.environments[]? | select(.status != "ok")] | length) > 0 then
+         c("1"; "By environment"),
+         (.environments[] | "  \(.env | pad(12)) " + env_line), ""
        else empty end),
       (if .changes then .changes as $ch
          | c("1"; "Since the last run: \($ch.new | length) new, \($ch.fixed | length) fixed\(if ($ch.unchecked | length) > 0 then ", \($ch.unchecked | length) not checked" else "" end)") + c("2"; "  (pmgr changes lists them)"), ""
@@ -88,7 +134,7 @@ report_text() {
        else empty end),
       ($shown | group_by(.area) | sort_by(.[0].area as $a | ["auth","oncall","security","identity","edge","data","compute","cluster","workload","apps","traffic","lifecycle","utilization","argo","pipeline","workflow"] | index($a))[]
         | c("1"; $titles[.[0].area] // .[0].area),
-          (.[] | "  \(c($colors[.severity]; $labels[.severity])) \(if (.id as $i | $new_ids | index($i)) != null then c("1"; "NEW ") else "" end)\(.resource): \(.message)",
+          (.[] | "  \(c($colors[.severity]; $labels[.severity])) \(if (.id as $i | $new_ids | index($i)) != null then c("1"; "NEW ") else "" end)\(if .env then "[\(.env)] " else "" end)\(.resource): \(.message)",
                  (if .fix != "" then "       fix: \(.fix)" else empty end),
                  (.where[]? | "       code: \(.repo)/\(.path):\(.line)"),
                  (if .link != "" then "       \(c("4"; .link))" else empty end))),
@@ -110,13 +156,18 @@ report_md() {
     | "# Platform report, \(.generated_at | fromdateiso8601 | strftime("%B %-d, %Y %H:%M")) UTC", "",
       ([["critical","error","warning","info"][] as $s | "**\($n[$s] // 0)** \($s)"] | join(", ")),
       (if ((.clusters | length) + (.accounts | length)) > 0 then
-        "", "## Access", "", "| | Name | AWS session | Kubernetes |", "|---|---|---|---|",
-        (.clusters[] | "| \(if .current then "*" else "" end) | \(.name) | \(.aws | gsub("_"; " ")) | \(.kubernetes | gsub("_"; " ")) |"),
-        (.accounts[] | "| | \(.name) | \(.aws | gsub("_"; " ")) | - |")
+        "", "## Access", "", "| | Environment | Name | AWS session | Kubernetes |", "|---|---|---|---|---|",
+        ([.environments[]?.env]) as $order | def pos: ((.env // "unassigned") as $e | $order | index($e)) // 99;
+        (.clusters | sort_by(pos)[] | "| \(if .current then "*" else "" end) | \(.env // "-") | \(.name) | \(if .aws == "gated" then "not activated (needs a ticket)" else .aws | gsub("_"; " ") end) | \(.kubernetes | gsub("_"; " ")) |"),
+        (.accounts | sort_by(pos)[] | "| | \(.env // "-") | \(.name) | \(if .aws == "gated" then "not activated (needs a ticket)" else .aws | gsub("_"; " ") end) | - |")
+       else empty end),
+      (if ([.environments[]?] | length) > 0 then
+        "", "## By environment", "", "| Environment | Status | Reachable | Not activated | Broken | Errors | Warnings |", "|---|---|---|---|---|---|---|",
+        (.environments[] | "| \(.env)\(if .gated then " (ticket)" else "" end) | \({ok: "ok", not_activated: "not activated", partial: "partly checked", broken: "access broken"}[.status]) | \(.ok | length)/\(.targets | length) | \(.not_activated | join(", ")) | \(.broken | join(", ")) | \((.findings.critical // 0) + (.findings.error // 0)) | \(.findings.warning // 0) |")
        else empty end),
       (.findings | group_by(.area) | sort_by(.[0].area as $a | ["auth","oncall","security","identity","edge","data","compute","cluster","workload","apps","traffic","lifecycle","utilization","argo","pipeline","workflow"] | index($a))[]
         | "", "## \($titles[.[0].area] // .[0].area)", "",
-          (.[] | "- **\(.severity)** `\(.resource)`: \(.message)"
+          (.[] | "- **\(.severity)** \(if .env then "[\(.env)] " else "" end)`\(.resource)`: \(.message)"
                  + (if .fix != "" then "  \n  Fix: \(.fix)" else "" end)
                  + (if .link != "" then "  \n  \(.link)" else "" end))),
       (if (.usage_minutes | length) > 0 then

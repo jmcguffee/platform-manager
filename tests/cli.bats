@@ -50,11 +50,13 @@ EOF
   [ "$status" -eq 1 ]
   r="$BATS_TEST_TMPDIR/report.json"
   got=$(jq -c '.findings[]' "$r" | checks)
-  for c in auth.no_access argo.degraded pipeline.broken workflow.no_plan_on_pr workflow.no_concurrency; do
+  for c in auth.gated argo.degraded pipeline.broken workflow.no_plan_on_pr workflow.no_concurrency; do
     [[ "$got" == *"$c "* ]] || { echo "missing $c in: $got"; return 1; }
   done
-  [ "$(jq -r '.findings[] | select(.check == "auth.no_access") | .link' "$r")" = "https://pim.example/activate" ]
-  [[ "$(jq -r '.findings[] | select(.check == "auth.no_access") | .fix' "$r")" == *AWS-Prod* ]]
+  # prd roles need a ticket, so an inactive one is info, tagged with its environment.
+  [ "$(jq -r '.findings[] | select(.check == "auth.gated") | "\(.severity) \(.env) \(.link)"' "$r")" = "info prd https://pim.example/activate" ]
+  [[ "$(jq -r '.findings[] | select(.check == "auth.gated") | .fix' "$r")" == *AWS-Prod* ]]
+  [ "$(jq -r '[.environments[] | "\(.env):\(.status)"] | join(",")' "$r")" = "stg:ok,prd:not_activated" ]
   [[ "$(jq -r '.findings[] | select(.check == "pipeline.broken") | .fix' "$r")" == *force-unlock* ]]
   [ "$(jq -r '.unseen | index("prod: Argo CD (no cluster access)") != null' "$r")" = true ]
 }
@@ -63,7 +65,8 @@ EOF
   run "$PMGR" doctor --format md
   [[ "${lines[0]}" == "# Platform report"* ]]
   [[ "$output" == *"## Pipelines"* ]]
-  [[ "$output" == *"| * | prod |"* ]]
+  [[ "$output" == *"| * | prd | prod |"* ]]
+  [[ "$output" == *"## By environment"* ]]
 }
 
 @test "use refuses a cluster without access, and switches a healthy one" {

@@ -86,17 +86,24 @@ auth_check() {
       expires_at: (if $expires == "" then null else $expires end), detail: $detail}'
 }
 
-# auth_findings NAME PIM_GROUP STATUS_JSON : the finding for a broken session (nothing when ok).
+# auth_findings NAME PIM_GROUP STATUS_JSON [ENV] [GATED] : the finding for a broken session (nothing when ok).
+# In a gated environment (its roles need a ticket to activate), an expired or ungranted role is the
+# normal state, so it's an info-level "not activated" finding rather than an error.
 auth_findings() {
   jq -c --arg name "$1" --arg group "$2" --arg pim "$(pim_url)" --arg path "$(config_path)" \
-    --arg hours "$(cfg '.pim.session_hours // 8')" '
+    --arg hours "$(cfg '.pim.session_hours // 8')" --arg env "${4:-}" --arg gated "${5:-false}" \
+    --arg ticket "$(cfg '.access.ticket_url // ""')" '
     . as $s
     | ("pmgr login " + $name) as $login
     | (if $group == "" then "" else " (PIM group: \($group))" end) as $g
     | ($pim != "") as $has_pim
-    | {area: "auth", resource: $name, evidence: {profile: $s.profile}, link: $pim,
+    | {area: "auth", resource: $name, env: (if $env == "" then null else $env end), evidence: {profile: $s.profile}, link: $pim,
        diag: (if $s.state == "no_cli" then null else {type: "auth", profile: $s.profile} end)} as $base
     | if $s.state == "ok" then empty
+      elif $gated == "true" and ($s.state == "expired" or $s.state == "no_access") then $base + {check: "auth.gated", severity: "info",
+          link: (if $ticket != "" then $ticket else $pim end),
+          message: "\($name) is in \($env), where roles need a ticket to activate. It isn'"'"'t active now, so pmgr didn'"'"'t check it this run; lower environments are the baseline. (\($s.state | gsub("_"; " ")): \($s.detail))",
+          fix: "When you need \($env), raise the access ticket and activate the role\(if $has_pim then " in Azure PIM\($g)" else "" end), then run `\($login)`."}
       elif $s.state == "expiring" then $base + {check: "auth.expiring", severity: "warning",
           message: "AWS session for \($name) ends soon: \($s.detail)",
           fix: (if $has_pim then "Re-activate in PIM\($g) before it lapses, then run `\($login)`." else "Run `\($login)`." end)}
@@ -140,6 +147,7 @@ auth_collapse() {
           | ($g | map(.resource) | sort) as $names
           | ($g | sort_by(.resource) | .[0].resource) as $first
           | {check: "auth.expired", severity: "error", area: "auth", resource: "sso-session \($session)",
+             env: ($g | map(.env) | unique | if length == 1 then .[0] else null end),
              message: "SSO session '"'"'\($session)'"'"' has expired, so \($g | length) profiles can'"'"'t sign in (\($names | join(", ")))",
              fix: "Run `pmgr login \($first)` (or `aws sso login --sso-session \($session)`). One login covers all of them.",
              link: $g[0].link, evidence: {profiles: ($g | map(.evidence.profile) | unique), detail: $g[0].message}} ]' <<<"$findings"

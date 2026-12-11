@@ -187,7 +187,8 @@ cmd_use() {
   name=$(jq -r .name <<<"$t") ctx=$(jq -r .context <<<"$t") profile=$(jq -r .aws_profile <<<"$t")
   SWEEP_CLUSTERS=$name sweep access
   local problems
-  problems=$(jq -s '[.[] | select(.severity == "error" or .severity == "critical")]' "$PMGR_TMP/findings.jsonl")
+  # A gated environment that isn't activated is only info in a report, but you can't switch to it.
+  problems=$(jq -s '[.[] | select(.severity == "error" or .severity == "critical" or .check == "auth.gated")]' "$PMGR_TMP/findings.jsonl")
   if [ "$(jq length <<<"$problems")" -gt 0 ] && [ "$force" -eq 0 ]; then
     printf '[]' >"$PMGR_TMP/clusters.json"
     jq -c '.[]' <<<"$problems" >"$PMGR_TMP/findings.jsonl"
@@ -233,7 +234,7 @@ cmd_login() {
   printf '[]' >"$PMGR_TMP/clusters.json"
   printf '[]' >"$PMGR_TMP/accounts.json"
   report_text "$(report_build)" 1
-  [ -n "$(pim_url)" ] && grep -q '"auth.no_access"' "$PMGR_TMP/findings.jsonl" &&
+  [ -n "$(pim_url)" ] && grep -qE '"auth\.(no_access|gated)"' "$PMGR_TMP/findings.jsonl" &&
     printf '\nThe role isn'"'"'t active yet. Activate it in PIM: %s\n' "$(pim_url)" >&2
   return 1
 }
